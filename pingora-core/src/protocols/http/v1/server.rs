@@ -1042,6 +1042,13 @@ impl HttpSession {
         self.pipelining_enabled = enabled;
     }
 
+    /// Set the most bytes to read at once for a request body.
+    ///
+    /// See [`HttpServerOptions::h1_body_buffer_size`](crate::apps::HttpServerOptions::h1_body_buffer_size).
+    pub fn set_body_buffer_size(&mut self, size: usize) {
+        self.body_reader.set_body_buf_size(size);
+    }
+
     /// Set the maximum number of fields accepted in the request head.
     pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
         self.header_limit = limit;

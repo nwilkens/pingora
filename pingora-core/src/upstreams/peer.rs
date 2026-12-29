@@ -559,6 +559,13 @@ pub struct PeerOptions {
     /// **Note:** This field is unstable and may be removed or changed in future versions.
     /// It exists primarily for compatibility with legacy servers that send malformed headers.
     pub allow_h1_response_invalid_content_length: bool,
+    /// The most bytes to read from the connection at once for an HTTP/1 response body.
+    ///
+    /// The proxy queues several of these pieces while the client reads slowly, so a smaller size
+    /// needs less memory for each slow client, and more reads for a large body. What arrives
+    /// together with the header is not limited by this. Values below 9 KiB are raised to that.
+    /// If `None`, the default of 32 KiB is used.
+    pub h1_body_buffer_size: Option<usize>,
     /// Controls automatically forwarded request headers sent to HTTP upstreams.
     pub http_upstream_request_policy: HttpUpstreamRequestPolicy,
     pub extra_proxy_headers: BTreeMap<String, Vec<u8>>,
@@ -673,6 +680,7 @@ impl PeerOptions {
             h2_stream_window_size: None,
             h2_connection_window_size: None,
             allow_h1_response_invalid_content_length: false,
+            h1_body_buffer_size: None,
             http_upstream_request_policy: HttpUpstreamRequestPolicy::default(),
             extra_proxy_headers: BTreeMap::new(),
             curves: None,

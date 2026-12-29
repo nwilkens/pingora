@@ -117,6 +117,9 @@ impl HttpSession {
             session.set_allow_h1_response_invalid_content_length(
                 options.allow_h1_response_invalid_content_length,
             );
+            if let Some(size) = options.h1_body_buffer_size {
+                session.set_body_buffer_size(size);
+            }
         }
         session
     }
@@ -533,6 +536,13 @@ impl HttpSession {
 
     pub fn set_allow_h1_response_invalid_content_length(&mut self, allow: bool) {
         self.allow_h1_response_invalid_content_length = allow;
+    }
+
+    /// Set the most bytes to read at once for a response body.
+    ///
+    /// See [`PeerOptions::h1_body_buffer_size`](crate::upstreams::peer::PeerOptions::h1_body_buffer_size).
+    pub fn set_body_buffer_size(&mut self, size: usize) {
+        self.body_reader.set_body_buf_size(size);
     }
 
     /// Set the maximum number of fields accepted in a response head.
@@ -959,7 +969,7 @@ impl UniqueID for HttpSession {
 mod tests_stream {
     use super::*;
     use crate::protocols::http::v1::body::{BodyMode, ParseState};
-    use crate::upstreams::peer::PeerOptions;
+    use crate::upstreams::peer::{HttpPeer, PeerOptions};
     use crate::ErrorType;
     use pingora_http::h1::parser_capabilities;
     use rstest::rstest;
@@ -1493,6 +1503,28 @@ mod tests_stream {
         let res = http_stream.read_response().await;
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().etype(), &ErrorType::InvalidHTTPHeader);
+    }
+
+    #[tokio::test]
+    async fn peer_option_limits_each_read_of_the_body() {
+        let body = vec![b'a'; 40 * 1024];
+        for (size, first) in [(None, 32 * 1024), (Some(10 * 1024), 10 * 1024)] {
+            let mock_io = Builder::new()
+                .read(b"HTTP/1.1 200 OK\r\nContent-Length: 40960\r\n\r\n")
+                .read(&body)
+                .build();
+            let mut peer = HttpPeer::new("127.0.0.1:80", false, String::new()).unwrap();
+            peer.options.h1_body_buffer_size = size;
+            let mut session = HttpSession::new_with_options(Box::new(mock_io), &peer);
+            session.read_response().await.unwrap();
+
+            let mut read = session.read_body_bytes().await.unwrap().unwrap().len();
+            assert_eq!(read, first);
+            while let Some(more) = session.read_body_bytes().await.unwrap() {
+                read += more.len();
+            }
+            assert_eq!(read, body.len());
+        }
     }
 
     #[tokio::test]

@@ -31,6 +31,8 @@ use crate::utils::BufRef;
 const BODY_BUFFER_SIZE: usize = 32 * 1024;
 // limit how much incomplete chunk-size and chunk-ext to buffer
 const PARTIAL_CHUNK_HEAD_LIMIT: usize = 1024 * 8;
+// A partial chunk head stays in the buffer, so there has to be room to read the rest of it.
+const MIN_BODY_BUFFER_SIZE: usize = PARTIAL_CHUNK_HEAD_LIMIT + 1024;
 // Trailers: https://datatracker.ietf.org/doc/html/rfc9112#section-7.1.2
 // TODO: proper trailer handling and parsing
 // generally trailers are an uncommonly used HTTP/1.1 feature, this is a somewhat
@@ -163,6 +165,11 @@ impl BodyReader {
             upstream,
             body_buf_overread: None,
         }
+    }
+
+    /// Set the most bytes to read at once, which is at least [`MIN_BODY_BUFFER_SIZE`].
+    pub fn set_body_buf_size(&mut self, size: usize) {
+        self.body_buf_size = size.max(MIN_BODY_BUFFER_SIZE);
     }
 
     pub fn need_init(&self) -> bool {
@@ -2321,6 +2328,28 @@ mod tests {
             }
             assert_eq!(received, payload);
             assert!(reader.body_complete());
+        }
+    }
+
+    #[tokio::test]
+    async fn smallest_body_buffer_finishes_the_longest_partial_chunk_head() {
+        let mut wire = b"3;".to_vec();
+        wire.resize(PARTIAL_CHUNK_HEAD_LIMIT, b'a');
+        for size in [0, PARTIAL_CHUNK_HEAD_LIMIT, MIN_BODY_BUFFER_SIZE] {
+            let mut stream = Builder::new()
+                .read(&wire)
+                .read(b"\r\nabc\r\n0\r\n\r\n")
+                .build();
+            let mut reader = BodyReader::new(false);
+            reader.set_body_buf_size(size);
+            assert_eq!(reader.body_buf_size, MIN_BODY_BUFFER_SIZE);
+            reader.init_chunked(b"");
+
+            let mut body = Vec::new();
+            while let Some(part) = reader.read_body(&mut stream).await.unwrap() {
+                body.extend_from_slice(reader.get_body(&part));
+            }
+            assert_eq!(body, b"abc");
         }
     }
 

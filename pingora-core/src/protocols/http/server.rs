@@ -420,6 +420,15 @@ where
         }
     }
 
+    /// Set the most bytes to read at once for an HTTP/1 request body.
+    ///
+    /// This is a no-op for non-HTTP/1 sessions.
+    pub fn set_h1_body_buffer_size(&mut self, size: usize) {
+        if let Self::H1(session) = self {
+            session.set_body_buffer_size(size);
+        }
+    }
+
     /// Set the maximum number of fields accepted in an HTTP/1 request head.
     ///
     /// This is a no-op for non-HTTP/1 sessions.

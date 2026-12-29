@@ -95,6 +95,14 @@ pub struct HttpServerOptions {
     /// Pingora's byte-size limit for the complete request head.
     pub h1_header_count_limit: HeaderLimit,
 
+    /// The most bytes to read from the connection at once for an HTTP/1 request body.
+    ///
+    /// The proxy queues several of these pieces while the upstream reads slowly, so a smaller
+    /// size needs less memory for each slow upload, and more reads for a large body. What arrives
+    /// together with the header is not limited by this. Values below 9 KiB are raised to that.
+    /// If `None`, the default of 32 KiB is used.
+    pub h1_body_buffer_size: Option<usize>,
+
     /// If set, close a downstream HTTP/2 connection that has been idle
     /// for this duration.
     ///
@@ -371,6 +379,9 @@ where
             let h1_header_count_limit = self
                 .server_options()
                 .map_or_else(HeaderLimit::default, |opts| opts.h1_header_count_limit);
+            let h1_body_buffer_size = self
+                .server_options()
+                .and_then(|opts| opts.h1_body_buffer_size);
             let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
             if *shutdown.borrow() {
                 // stop downstream from reusing if this service is shutting down soon
@@ -384,12 +395,18 @@ where
                     .and_then(|opts| opts.keepalive_request_limit),
             );
             session.set_h1_header_count_limit(h1_header_count_limit);
+            if let Some(size) = h1_body_buffer_size {
+                session.set_h1_body_buffer_size(size);
+            }
 
             let mut result = self.process_new_http(session, shutdown).await;
             while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
                 let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
                 // Keepalive reuse creates a fresh session, so reapply listener parser settings.
                 session.set_h1_header_count_limit(h1_header_count_limit);
+                if let Some(size) = h1_body_buffer_size {
+                    session.set_h1_body_buffer_size(size);
+                }
                 if let Some(persistent_settings) = persistent_settings {
                     persistent_settings.apply_to_session(&mut session);
                 }
@@ -408,6 +425,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
+    use pingora_http::ResponseHeader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
     use tokio_test::io::Builder;
 
     #[test]
@@ -416,6 +437,70 @@ mod tests {
             HttpServerOptions::default().h1_header_count_limit,
             HeaderLimit::default()
         );
+    }
+
+    struct FirstPiece {
+        options: HttpServerOptions,
+        got_head: Notify,
+        lens: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl HttpServerApp for FirstPiece {
+        async fn process_new_http(
+            self: &Arc<Self>,
+            mut session: ServerSession,
+            _shutdown: &ShutdownWatch,
+        ) -> Option<ReusedHttpStream> {
+            session.read_request().await.ok().filter(|read| *read)?;
+            self.got_head.notify_one();
+            let piece = session.read_request_body().await.unwrap().unwrap();
+            self.lens.lock().push(piece.len());
+            session.drain_request_body().await.unwrap();
+            let mut resp = Box::new(ResponseHeader::build(200, None).unwrap());
+            resp.insert_header("Content-Length", "0").unwrap();
+            session.write_response_header(resp).await.unwrap();
+            let settings = HttpPersistentSettings::for_session(&session);
+            let stream = session.finish().await.unwrap()?;
+            Some(ReusedHttpStream::from_reusable_stream(stream, settings))
+        }
+
+        fn server_options(&self) -> Option<&HttpServerOptions> {
+            Some(&self.options)
+        }
+    }
+
+    #[tokio::test]
+    async fn body_buffer_size_applies_to_every_request_of_a_connection() {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let mut request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20480\r\n\r\n".to_vec();
+        let head = request.len();
+        request.resize(head + 20480, b'a');
+        let app = Arc::new(FirstPiece {
+            options: HttpServerOptions {
+                h1_body_buffer_size: Some(10 * 1024),
+                ..Default::default()
+            },
+            got_head: Notify::new(),
+            lens: Mutex::default(),
+        });
+
+        let (_shutdown, watch) = tokio::sync::watch::channel(false);
+        let requests = async {
+            for _ in 0..2 {
+                // Otherwise a part of the body is read together with the head.
+                client.write_all(&request[..head]).await.unwrap();
+                app.got_head.notified().await;
+                client.write_all(&request[head..]).await.unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    client.read_buf(&mut response).await.unwrap();
+                }
+            }
+            drop(client);
+        };
+        tokio::join!(app.process_new(Box::new(server), &watch), requests);
+        assert_eq!(*app.lens.lock(), [10 * 1024, 10 * 1024]);
     }
 
     #[test]
